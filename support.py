@@ -85,7 +85,8 @@ class Helper:
                 self.proc.stdin.flush()
                 response = self.responses.get(timeout=30)
                 if not response or response.get("v")!=1 or not response.get("ok"):
-                    raise LinkError("Link operation failed; verify peer, invitation and relay readiness")
+                    reason=(response or {}).get("error", "Helper stopped")
+                    raise LinkError(reason)
                 return response["result"]
             except (OSError, queue.Empty, ValueError) as exc:
                 if isinstance(exc, LinkError):

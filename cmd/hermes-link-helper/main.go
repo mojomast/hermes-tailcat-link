@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -25,6 +26,10 @@ import (
 
 const version = 1
 const maxBody = 1 << 20
+
+type controlError string
+
+func (e controlError) Error() string { return string(e) }
 
 type request struct {
 	V          int                  `json:"v"`
@@ -256,7 +261,7 @@ func command(q request) (any, error) {
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != 200 {
-			return nil, errors.New("enrollment refused")
+			return nil, controlError(fmt.Sprintf("enrollment endpoint refused HTTP %d", resp.StatusCode))
 		}
 		var result any
 		err = json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&result)
@@ -287,7 +292,11 @@ func main() {
 		}
 		result, err := command(q)
 		if err != nil {
-			out.Encode(map[string]any{"v": version, "ok": false, "error": "link operation failed; check configuration and readiness"})
+			reason := "link operation failed; check configuration and readiness"
+			if e, ok := err.(controlError); ok {
+				reason = string(e)
+			}
+			out.Encode(map[string]any{"v": version, "ok": false, "error": reason})
 		} else {
 			out.Encode(map[string]any{"v": version, "ok": true, "result": result})
 		}

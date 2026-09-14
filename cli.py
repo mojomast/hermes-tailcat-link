@@ -66,7 +66,7 @@ def control(op,**data):
     try:
         code,_,body=http_request(runtime["url"]+"/control","POST",json.dumps(dict(op=op,**data)).encode(),headers={"X-Link-Control":secret_get("LINK_CONTROL_TOKEN")})
         result=json.loads(body)
-        if code!=200 or "error" in result:raise LinkError("Link request refused; check helper, peer state and invitation expiry")
+        if code!=200 or "error" in result:raise LinkError(result.get("error","Link request refused"))
         return result
     except LinkError:raise
     except Exception:raise LinkError("Link owner unavailable; start the configured gateway") from None

@@ -15,7 +15,7 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from .enrollment import EnrollmentStore, alias
+from .enrollment import EnrollmentStore, EnrollmentError, alias
 from .support import Helper, LinkError, compatible, configuration, config_update, home, secret_set, secret_get, secret_delete
 
 MAX_BODY = 1_048_576
@@ -96,7 +96,8 @@ class Service:
                     frames=traceback.extract_tb(exc.__traceback__)
                     location=frames[-1] if frames else None
                     logging.getLogger(__name__).warning("Link request refused: %s at %s:%s",type(exc).__name__,location.name if location else "unknown",location.lineno if location else 0)
-                    status,headers,body=400,{},b'{"error":"link request refused; check status"}'
+                    reason=str(exc) if isinstance(exc,(LinkError,EnrollmentError)) else "link request refused; check status"
+                    status,headers,body=400,{},json.dumps({"error":reason}).encode()
                 try:
                     self.send_response(status)
                     self.send_header("Content-Type",headers.get("Content-Type","application/json"))
