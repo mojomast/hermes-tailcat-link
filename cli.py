@@ -59,8 +59,8 @@ def configure(args):
         # Enable the EXISTING A2A plugin; never clone/register its model tools.
         plugins=c.setdefault("plugins",{})
         enabled=plugins.setdefault("enabled",[])
-        if "a2a-platform" not in enabled:enabled.append("a2a-platform")
-        plugins["disabled"]=[p for p in plugins.get("disabled",[]) if p!="a2a-platform"]
+        if "platforms/a2a" not in enabled:enabled.append("platforms/a2a")
+        plugins["disabled"]=[p for p in plugins.get("disabled",[]) if p not in ("a2a-platform","platforms/a2a")]
     config_update(update)
     return {"configured":True,"receiving_profile":str(home()),"receive":args.receive,
             "next":"Start hermes gateway run for this profile. Enable hermes tools enable a2a --platform cli for the next session."}
