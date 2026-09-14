@@ -12,7 +12,9 @@ class EnrollmentTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.now = 1000
-        self.store = EnrollmentStore(Path(self.tmp.name) / "state", clock=lambda: self.now)
+        self.store = EnrollmentStore(
+            Path(self.tmp.name) / "state", clock=lambda: self.now
+        )
         self.identity = "nodekey:" + "a" * 64
         self.ref = "LINK_PEER_" + "A" * 32
 
@@ -21,7 +23,16 @@ class EnrollmentTests(unittest.TestCase):
         enrollment = self.store.redeem(invitation, "controller", self.identity)
         self.assertEqual(self.store.status()[0]["state"], "pending")
         self.store.activate(enrollment, self.ref)
-        self.assertEqual(self.store.status(), [{"name": "controller", "direction": "controller-to-worker", "state": "trusted"}])
+        self.assertEqual(
+            self.store.status(),
+            [
+                {
+                    "name": "controller",
+                    "direction": "controller-to-worker",
+                    "state": "trusted",
+                }
+            ],
+        )
         with self.assertRaises(EnrollmentError):
             self.store.redeem(invitation, "other", "nodekey:" + "b" * 64)
         status = json.dumps(self.store.status())
@@ -45,13 +56,17 @@ class EnrollmentTests(unittest.TestCase):
 
     def test_concurrent_redeem_one_winner(self):
         invitation = self.store.issue()
+
         def redeem(i):
             store = EnrollmentStore(self.store.directory, clock=lambda: self.now)
             try:
-                store.redeem(invitation, "peer" + str(i), "nodekey:" + format(i, "064x"))
+                store.redeem(
+                    invitation, "peer" + str(i), "nodekey:" + format(i, "064x")
+                )
                 return True
             except EnrollmentError:
                 return False
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             self.assertEqual(sum(pool.map(redeem, range(8))), 1)
         self.assertEqual(len(self.store.status()), 1)
@@ -76,7 +91,9 @@ class EnrollmentTests(unittest.TestCase):
         self.assertEqual(self.store.revoke("first"), self.ref)
         self.store.revoke("first")
         restarted = EnrollmentStore(self.store.directory, clock=lambda: self.now)
-        self.assertEqual([p["state"] for p in restarted.status()], ["revoked", "trusted"])
+        self.assertEqual(
+            [p["state"] for p in restarted.status()], ["revoked", "trusted"]
+        )
         with self.assertRaises(EnrollmentError):
             restarted.redeem(invitation, "third", "nodekey:" + "c" * 64)
 
