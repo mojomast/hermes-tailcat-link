@@ -158,17 +158,18 @@ func command(q request) (any, error) {
 				fail(w, 503)
 				return
 			}
-			identity := s.PeerIdentity(r.RemoteAddr)
-			if identity == "" {
-				fail(w, 401)
-				return
+			// Every task/ACK engine has exactly ONE allowed client key.
+			// Bootstrap does not assert an authenticated persistent identity.
+			identity := ""
+			if !q.Enrollment {
+				identity = q.Peer.String()
 			}
 			if q.Enrollment {
 				if r.Method != "POST" || (r.URL.Path != "/enroll" && r.URL.Path != "/ack") {
 					fail(w, 404)
 					return
 				}
-			} else if !allowedPath(r.URL.Path) || !same(r.Header.Get("Authorization"), "Bearer "+q.Token) {
+			} else if (!allowedPath(r.URL.Path) && r.URL.Path != "/ack") || !same(r.Header.Get("Authorization"), "Bearer "+q.Token) {
 				fail(w, 401)
 				return
 			}
@@ -255,6 +256,7 @@ func command(q request) (any, error) {
 		defer cancel()
 		req, _ := http.NewRequestWithContext(ctx, "POST", "http://peer.invalid"+q.Path, bytes.NewReader(q.Body))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+q.Token)
 		resp, err := c.Do(req)
 		if err != nil {
 			return nil, err

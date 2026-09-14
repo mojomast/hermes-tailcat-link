@@ -231,6 +231,9 @@ class Service:
         capability=str(body.get("capability",""))
         if capability.split(".")[0]!=ident:raise LinkError("Invitation mismatch")
         name="peer-"+ident[:12]
+        # Nomination is NOT authorization. The dedicated key-restricted ACK
+        # connection must prove possession before this pending grant is trusted.
+        identity=body.get("public","")
         self.store.redeem(capability,name,identity)
         keys=self.helper.call("identity")
         token=secrets.token_urlsafe(32)
@@ -247,7 +250,7 @@ class Service:
         except Exception:raise LinkError("Invalid invitation") from None
         if packet.get("v")!=1 or packet.get("direction")!="controller-to-worker" or not 0<float(packet.get("expires",0))-time.time()<=905:raise LinkError("Invitation invalid or expired")
         keys=self.helper.call("identity")
-        grant=self.helper.call("exchange",address=packet["address"],key=keys["key"],path="/enroll",body={"v":1,"direction":"controller-to-worker","capability":packet["capability"]})
+        grant=self.helper.call("exchange",address=packet["address"],key=keys["key"],path="/enroll",body={"v":1,"direction":"controller-to-worker","capability":packet["capability"],"public":keys["public"]})
         # Tailcat pins bootstrap identity cryptographically; dedicated task address
         # comes only through that channel, never a caller-supplied Agent Card.
         if grant.get("v")!=1 or grant.get("direction")!="controller-to-worker":raise LinkError("Invalid enrollment response")
@@ -258,7 +261,7 @@ class Service:
         self.forward(p);self.publish()
         # The remote is not activated until the controller record is durable.
         try:
-            self.helper.call("exchange",address=packet["address"],key=keys["key"],path="/ack",body={"token":grant["token"]})
+            self.helper.call("exchange",address=grant["address"],key=keys["key"],path="/ack",token=grant["token"],body={"token":grant["token"]})
         except LinkError:
             return {"name":name,"state":"pending","message":"Acknowledgment outcome unknown; status can verify access. Do not redeem again."}
         self.state(name,"trusted")
@@ -317,8 +320,12 @@ class Service:
         parts=path.split("/")
         if len(parts)<4:raise LinkError("Unknown route")
         kind,name=parts[1:3];suffix="/"+"/".join(parts[3:])
-        if kind=="bootstrap" and local and method=="POST" and suffix in ("/enroll","/ack"):
-            with self.lock:return result(self.enroll(name,headers.get("X-Link-Identity",""),json.loads(data),suffix=="/ack"))
+        if kind=="bootstrap" and local and method=="POST" and suffix=="/enroll":
+            with self.lock:return result(self.enroll(name,"",json.loads(data)))
+        if kind=="incoming" and local and method=="POST" and suffix=="/ack":
+            with self.lock:
+                p=self.peer(name)
+                return result(self.enroll(p["id"],headers.get("X-Link-Identity",""),json.loads(data),True))
         if suffix not in ("/","/.well-known/agent-card.json","/.well-known/agent.json"):raise LinkError("Route refused")
         if kind=="incoming" and local:
             with self.lock:
