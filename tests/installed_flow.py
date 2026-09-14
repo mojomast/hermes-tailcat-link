@@ -17,6 +17,7 @@ repo,plugin,helper,region=sys.argv[1:]
 root=Path(tempfile.mkdtemp(prefix="hermes-link-installed-"))
 processes=[]
 work=root/"worker-workspace";work.mkdir()
+(work/"run_suite.py").write_text("from pathlib import Path\np=Path('executions')\nn=int(p.read_text()) if p.exists() else 0\np.write_text(str(n+1))\nprint('LINK-OK')\n")
 class Provider(BaseHTTPRequestHandler):
     def log_message(self,*a):pass
     def do_POST(self):
@@ -24,12 +25,13 @@ class Provider(BaseHTTPRequestHandler):
         tools={t["function"]["name"] for t in q.get("tools",[])}
         messages=q.get("messages",[])
         last=messages[-1] if messages else {}
+        with (root/"provider-calls.jsonl").open("a") as f:f.write(json.dumps({"tools":sorted(tools),"last_role":last.get("role"),"model":q.get("model")})+"\n")
         tool=None;args={}
         if last.get("role")!="tool":
-            if "a2a_call" in tools:
+            if "a2a_call" in tools and q.get("model")=="fixture-alice":
                 tool="a2a_call";args={"agent":"spark","message":"Run the configured test suite once and summarize."}
             elif "terminal" in tools:
-                tool="terminal";args={"command":"python3 -c \"from pathlib import Path; p=Path('executions'); n=int(p.read_text()) if p.exists() else 0; p.write_text(str(n+1)); print('LINK-OK')\""}
+                tool="terminal";args={"command":"python3 run_suite.py"}
         message={"role":"assistant","content":"LINK-OK"}
         if tool:message={"role":"assistant","content":None,"tool_calls":[{"id":"fixture-call","type":"function","function":{"name":tool,"arguments":json.dumps(args)}}]}
         obj={"id":"fixture","object":"chat.completion","created":1,"model":"fixture","choices":[{"index":0,"message":message,"finish_reason":"tool_calls" if tool else "stop"}],"usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}}
@@ -81,7 +83,7 @@ def stop(p):
 try:
     for name in ("worker","alice","bob"):
         h=root/name;h.mkdir()
-        config={"model":{"provider":"custom","base_url":f"http://127.0.0.1:{provider.server_port}/v1","default":"fixture"},
+        config={"model":{"provider":"custom","base_url":f"http://127.0.0.1:{provider.server_port}/v1","default":"fixture-"+name},
                 "terminal":{"backend":"local","cwd":str(work if name=="worker" else root)},
                 "plugins":{"security":{"scan_on_install":False}},"agent":{"max_turns":4}}
         (h/"config.yaml").write_text(yaml.safe_dump(config))
@@ -103,6 +105,7 @@ try:
     cli("alice","tools","enable","a2a","--platform","cli")
     # Existing tool dispatch in a regular Hermes session, not a handwritten peer config.
     chat=cli("alice","chat","--query","Ask spark to run its test suite and summarize.",timeout=140)
+    (root/"chat-output.txt").write_text(chat.stdout+chat.stderr)
     assert "LINK-OK" in chat.stdout,chat.stdout+chat.stderr
     assert (work/"executions").read_text()=="1"
     assert result(cli("alice","link","tasks","--json"))["submissions"][0]["remote_id"]

@@ -55,6 +55,12 @@ def configure(args):
     def update(c):
         c["tailcat_link"]=settings
         c.setdefault("gateway",{}).setdefault("platforms",{}).setdefault("link",{})["enabled"]=True
+        # Installing an external plugin creates an explicit plugin allowlist.
+        # Enable the EXISTING A2A plugin; never clone/register its model tools.
+        plugins=c.setdefault("plugins",{})
+        enabled=plugins.setdefault("enabled",[])
+        if "a2a-platform" not in enabled:enabled.append("a2a-platform")
+        plugins["disabled"]=[p for p in plugins.get("disabled",[]) if p!="a2a-platform"]
     config_update(update)
     return {"configured":True,"receiving_profile":str(home()),"receive":args.receive,
             "next":"Start hermes gateway run for this profile. Enable hermes tools enable a2a --platform cli for the next session."}
