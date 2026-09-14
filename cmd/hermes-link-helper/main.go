@@ -142,7 +142,13 @@ func command(q request) (any, error) {
 			return nil, errors.New("expiry")
 		}
 		var s *transport.Server
+		ready := make(chan struct{})
 		h := handlerLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-ready:
+			case <-r.Context().Done():
+				return
+			}
 			if s == nil {
 				fail(w, 503)
 				return
@@ -187,6 +193,7 @@ func command(q request) (any, error) {
 			cfg.Clients = []key.NodePublic{q.Peer}
 		}
 		s, err = transport.Start(cfg, h)
+		close(ready)
 		if err != nil {
 			return nil, err
 		}
