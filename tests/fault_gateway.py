@@ -36,7 +36,7 @@ def trace(frame, event, arg):
         if obj.cfg.get("receive"):
             for name in ("fixture-legacy-empty", "fixture-legacy-missing"):
                 obj.adapter.tasks.create(name, "fixture-context", "")
-                obj.adapter.tasks.complete(name, "fixture seed", state="completed")
+                obj.adapter.tasks.complete(name, "completed", "fixture seed")
             with obj.adapter.tasks._lock:
                 obj.adapter.tasks._tasks["fixture-legacy-missing"].pop("peer", None)
     if not arm.exists():
