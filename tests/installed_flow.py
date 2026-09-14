@@ -487,13 +487,38 @@ try:
         path="/enroll",
         body=wrong,
     )["ok"]
-    grant = raw.call(
-        "exchange",
-        address=packet["address"],
-        key=keys["key"],
-        path="/enroll",
-        body=proposal,
-    )["result"]
+    # Redeem concurrently over TWO real Tailcat clients. Exactly one pending
+    # reservation wins; this is not a state-store-only concurrency test.
+    contender = PrivateHelper()
+    other = contender.call("identity")["result"]
+    other_proposal = dict(proposal, public=other["public"])
+    with concurrent.futures.ThreadPoolExecutor() as executor:
+        one = executor.submit(
+            raw.call,
+            "exchange",
+            address=packet["address"],
+            key=keys["key"],
+            path="/enroll",
+            body=proposal,
+        )
+        two = executor.submit(
+            contender.call,
+            "exchange",
+            address=packet["address"],
+            key=other["key"],
+            path="/enroll",
+            body=other_proposal,
+        )
+        responses = [one.result(timeout=25), two.result(timeout=25)]
+    assert sum(bool(r["ok"]) for r in responses) == 1
+    if responses[0]["ok"]:
+        grant = responses[0]["result"]
+        contender.close()
+    else:
+        raw.close()
+        raw = contender
+        keys = other
+        grant = responses[1]["result"]
     wrongkey = raw.call("identity")["result"]
     assert not raw.call(
         "exchange",
@@ -599,6 +624,12 @@ try:
         == "ready"
     )
     peers = result(cli("worker", "link", "list", "--json"))["peers"]
+    until(
+        lambda: (
+            result(cli("bob", "link", "status", "spark", "--json"))["peers"][0]["a2a"]
+            == "ready"
+        )
+    )
     first_packet = json.loads(base64.urlsafe_b64decode(invite))
     revoked = "peer-" + first_packet["capability"].split(".")[0][:12]
     reply_waiting.clear()
@@ -621,6 +652,12 @@ try:
     assert sorted(states) == ["ready", "unavailable"], states
     stop(worker)
     worker = start("worker")
+    until(
+        lambda: (
+            result(cli("bob", "link", "status", "spark", "--json"))["peers"][0]["a2a"]
+            == "ready"
+        )
+    )
     assert (
         result(cli("alice", "link", "status", "spark", "--json"))["peers"][0]["a2a"]
         == "unavailable"
