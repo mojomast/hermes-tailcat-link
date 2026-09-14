@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import secrets
 import base64
 import subprocess
 import sys
@@ -342,11 +343,10 @@ try:
                 "backend": "local",
                 "cwd": str(work if name == "worker" else root),
             },
-            "plugins": {"security": {"scan_on_install": False}},
             "agent": {"max_turns": 4},
         }
         (h / "config.yaml").write_text(yaml.safe_dump(config))
-        (h / ".env").write_text("OPENAI_API_KEY=fixture\n")
+        (h / ".env").write_text("OPENAI_API_KEY=" + secrets.token_urlsafe(24) + "\n")
         (h / ".env").chmod(0o600)
         cli(name, "plugins", "install", "file://" + plugin, "--enable")
         cli(name, "link", "--help")
@@ -494,13 +494,14 @@ try:
         path="/ack",
         body={"token": grant["token"]},
     )["ok"]
+    local_key = secrets.token_urlsafe(24)
     local = raw.call(
         "forward",
         id="pending",
         address=grant["address"],
         key=keys["key"],
         token=grant["token"],
-        local_token="fixture-local",
+        local_token=local_key,
     )["result"]["url"]
     from urllib.parse import urlsplit
 
@@ -509,7 +510,7 @@ try:
     c.request(
         "GET",
         "/.well-known/agent-card.json",
-        headers={"Authorization": "Bearer fixture-local"},
+        headers={"Authorization": "Bearer " + local_key},
     )
     r = c.getresponse()
     r.read()

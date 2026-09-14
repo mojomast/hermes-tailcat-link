@@ -104,7 +104,9 @@ class Contracts(unittest.TestCase):
                     runtime.http_request(url)
 
     def test_headers_and_body_not_in_exception_text(self):
-        secret = "fixture-private-value-not-for-logs"
+        import secrets
+
+        secret = secrets.token_urlsafe(24)
         with self.assertRaises(support.LinkError) as err:
             runtime.http_request(
                 "http://" + secret + "@127.0.0.1/", data=secret.encode()
