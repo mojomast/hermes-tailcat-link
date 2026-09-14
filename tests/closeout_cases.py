@@ -56,10 +56,9 @@ def run(g):
         )
 
     def database(name):
-        paths = list((root / name / "plugin-data/tailcat-link").glob("*.sqlite*"))
-        paths = [p for p in paths if not p.name.endswith(("-wal", "-shm", "-journal"))]
-        assert len(paths) == 1
-        return sqlite3.connect(paths[0])
+        path = root / name / "plugin-data/tailcat-link/enrollment.db"
+        assert path.is_file()
+        return sqlite3.connect(path)
 
     def assert_revoked(ident, alias):
         incoming = "peer-" + ident[:12]
