@@ -26,9 +26,15 @@ def setup_parser(parser):
         p=sub.add_parser(cmd);p.add_argument("--json",action="store_true")
     for cmd in ("status","revoke"):
         p=sub.add_parser(cmd);p.add_argument("name");p.add_argument("--json",action="store_true")
+    p=sub.add_parser("task",help="Poll a known journal entry without resubmitting")
+    p.add_argument("id");p.add_argument("--json",action="store_true")
 
 def configure(args):
     compatible()
+    if sys.platform not in ("linux", "darwin"):
+        raise LinkError("This preview requires POSIX profile permissions; Windows runtime is not supported")
+    if secret_get("A2A_BEARER_TOKEN") or secret_get("A2A_PEER_TOKENS"):
+        raise LinkError("Use a dedicated profile without existing A2A receiver credentials")
     from hermes_cli.config import load_config
     current=load_config()
     if current.get("gateway",{}).get("multiplex_profiles"):
@@ -87,7 +93,7 @@ def dispatch(args):
             result=control("join",name=args.name,invitation=invitation)
         elif cmd=="invite":result=control("invite",ttl=args.ttl)
         elif cmd=="disable":
-            result=control("disable")
+            result=control("disable") if configuration().get("enabled") else {"enabled":False}
             def update(c):
                 c.setdefault("tailcat_link",{})["enabled"]=False
                 c.setdefault("gateway",{}).setdefault("platforms",{}).setdefault("link",{})["enabled"]=False
@@ -95,6 +101,7 @@ def dispatch(args):
         elif cmd=="list":result=control("status")
         elif cmd in ("status","revoke"):result=control(cmd,name=args.name)
         elif cmd=="tasks":result=control("tasks")
+        elif cmd=="task":result=control("task",id=args.id)
         else:raise LinkError("Unknown link command")
         if cmd=="invite" and not args.json:
             print(result["direction"]);print(result["invitation"])

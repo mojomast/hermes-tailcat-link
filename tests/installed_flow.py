@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
+import base64
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,8 @@ import yaml
 repo,plugin,helper,region=sys.argv[1:]
 root=Path(tempfile.mkdtemp(prefix="hermes-link-installed-"))
 processes=[]
+release_reply=threading.Event();release_reply.set()
+reply_waiting=threading.Event()
 work=root/"worker-workspace";work.mkdir()
 (work/"run_suite.py").write_text("from pathlib import Path\np=Path('executions')\nn=int(p.read_text()) if p.exists() else 0\np.write_text(str(n+1))\nprint('LINK-OK')\n")
 class Provider(BaseHTTPRequestHandler):
@@ -25,11 +29,16 @@ class Provider(BaseHTTPRequestHandler):
         tools={t["function"]["name"] for t in q.get("tools",[])}
         messages=q.get("messages",[])
         last=messages[-1] if messages else {}
+        if q.get("model")=="fixture-worker" and last.get("role")=="tool" and not release_reply.is_set():
+            reply_waiting.set()
+            assert release_reply.wait(40), "test provider release deadline"
         with (root/"provider-calls.jsonl").open("a") as f:f.write(json.dumps({"tools":sorted(tools),"last_role":last.get("role"),"model":q.get("model")})+"\n")
         tool=None;args={}
         if last.get("role")!="tool":
-            if "a2a_call" in tools and q.get("model")=="fixture-alice":
-                tool="a2a_call";args={"agent":"spark","message":"Run the configured test suite once and summarize."}
+            if q.get("model")=="fixture-alice" and ("a2a_call" in tools or "tool_call" in tools):
+                args={"agent":"spark","message":"Run the configured test suite once and summarize."}
+                tool="a2a_call"
+                if tool not in tools:tool="tool_call";args={"name":"a2a_call","arguments":args}
             elif "terminal" in tools:
                 tool="terminal";args={"command":"python3 run_suite.py"}
         message={"role":"assistant","content":"LINK-OK"}
@@ -49,7 +58,7 @@ threading.Thread(target=provider.serve_forever,daemon=True).start()
 
 def env(name):
     h=root/name
-    return {"PATH":os.environ["PATH"],"HOME":str(root/"home"),"HERMES_HOME":str(h),"PYTHONPATH":repo,
+    return {"PATH":os.environ["PATH"],"HOME":str(root/"home"),"HERMES_HOME":str(h),
         "PYTHONUNBUFFERED":"1","TS_DEBUG_ALWAYS_USE_DERP":"true","IN_TS_TEST":"true","HERMES_QUIET":"1"}
 
 def cli(name,*args,input=None,ok=True,timeout=45):
@@ -80,7 +89,48 @@ def stop(p):
     try:p.wait(timeout=15)
     except subprocess.TimeoutExpired:p.kill();p.wait();raise AssertionError("gateway failed to shut down")
 
+def until(predicate,seconds=20):
+    deadline=time.monotonic()+seconds
+    while time.monotonic()<deadline:
+        if predicate():return
+        time.sleep(.1)
+    raise AssertionError("condition deadline exceeded")
+
+def peer_http(name,method="GetTask",params=None,path="/"):
+    from dotenv import dotenv_values
+    from urllib.parse import urlsplit
+    cfg=yaml.safe_load((root/name/"config.yaml").read_text())["a2a_agents"]["spark"]
+    token=dotenv_values(root/name/".env")[cfg["auth"]["token"][2:-1]]
+    u=urlsplit(cfg["url"])
+    c=http.client.HTTPConnection(u.hostname,u.port,timeout=115)
+    c.request("POST",u.path+path,json.dumps({"jsonrpc":"2.0","id":1,"method":method,"params":params or {}}),{"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+    r=c.getresponse();body=r.read();c.close()
+    return r.status,json.loads(body)
+
+def task(name,context=""):
+    return peer_http(name,"SendMessage",{"message":{"role":"user","contextId":context,"parts":[{"kind":"text","text":"Run the test suite once."}]}})
+
+def helper_pid(owner):
+    children=Path(f"/proc/{owner.pid}/task/{owner.pid}/children").read_text().split()
+    found=[int(pid) for pid in children if Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0]==os.fsencode(helper)]
+    assert len(found)==1,"expected exactly one owned helper"
+    return found[0]
+
+class PrivateHelper:
+    def __init__(self):
+        self.p=subprocess.Popen([helper],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env("raw"),text=True)
+        processes.append(self.p)
+    def call(self,op,**values):
+        self.p.stdin.write(json.dumps(dict(v=1,op=op,**values))+"\n");self.p.stdin.flush()
+        return json.loads(self.p.stdout.readline())
+    def close(self):
+        self.p.stdin.close();self.p.wait(timeout=8)
+
 try:
+    # The Python environment must have this exact core installed. No development
+    # import path is inherited or added; all commands run outside both checkouts.
+    check=subprocess.run([sys.executable,"-c","import hermes_cli;print(hermes_cli.__file__)"],env=env("check"),cwd=root,text=True,capture_output=True,check=True)
+    assert Path(check.stdout.strip()).resolve().parent.parent==Path(repo).resolve()
     for name in ("worker","alice","bob"):
         h=root/name;h.mkdir()
         config={"model":{"provider":"custom","base_url":f"http://127.0.0.1:{provider.server_port}/v1","default":"fixture-"+name},
@@ -108,16 +158,74 @@ try:
     (root/"chat-output.txt").write_text(chat.stdout+chat.stderr)
     assert "LINK-OK" in chat.stdout,chat.stdout+chat.stderr
     assert (work/"executions").read_text()=="1"
-    assert result(cli("alice","link","tasks","--json"))["submissions"][0]["remote_id"]
+    journal=result(cli("alice","link","tasks","--json"))["submissions"][0]
+    remote=journal["remote_id"];assert remote
+    assert result(cli("alice","link","task",journal["id"],"--json"))["execution"]=="remote-record-found"
+    own=peer_http("alice",params={"id":remote})[1]["result"]
+    for method in ("GetTask","CancelTask","SubscribeToTask","CreateTaskPushNotificationConfig","SendStreamingMessage"):
+        denied=peer_http("bob",method,{"id":remote,"taskId":remote})
+        assert denied[0]!=200 or "error" in denied[1],method
+    for name in ("alice","bob"):
+        assert peer_http(name,"SubscribeToTask",{"id":remote})[0]!=200
+        assert peer_http(name,"GetTask",{"id":remote,"tenant":"other"})[0]!=200
+        assert peer_http(name,"GetTask",{"id":remote},"/other-profile/")[0]!=200
+    code,bobtask=task("bob",own["contextId"])
+    assert code==200 and "result" in bobtask
+    bobtask=bobtask["result"].get("task",bobtask["result"])
+    assert bobtask["contextId"]!=own["contextId"]
+    assert peer_http("bob",params={"id":bobtask["id"]})[1].get("result")
+    listed=peer_http("bob","ListTasks")[1]["result"]["tasks"]
+    assert remote not in [t["id"] for t in listed]
+    assert (work/"executions").read_text()=="2"
+
+    # Real pending enrollment: nominated key is NOT yet authorized. Wrong key
+    # cannot ACK. A helper crash abandons it and leaves the consumed tombstone.
+    pending=result(cli("worker","link","invite","--json"))["invitation"]
+    packet=json.loads(base64.urlsafe_b64decode(pending))
+    raw=PrivateHelper();keys=raw.call("identity")["result"]
+    proposal={"v":1,"direction":"controller-to-worker","capability":packet["capability"],"public":keys["public"]}
+    wrong=dict(proposal,capability=packet["capability"]+"invalid")
+    assert not raw.call("exchange",address=packet["address"],key=keys["key"],path="/enroll",body=wrong)["ok"]
+    grant=raw.call("exchange",address=packet["address"],key=keys["key"],path="/enroll",body=proposal)["result"]
+    wrongkey=raw.call("identity")["result"]
+    assert not raw.call("exchange",address=grant["address"],key=wrongkey["key"],token=grant["token"],path="/ack",body={"token":grant["token"]})["ok"]
+    local=raw.call("forward",id="pending",address=grant["address"],key=keys["key"],token=grant["token"],local_token="fixture-local")["result"]["url"]
+    from urllib.parse import urlsplit
+    u=urlsplit(local);c=http.client.HTTPConnection(u.hostname,u.port,timeout=10)
+    c.request("GET","/.well-known/agent-card.json",headers={"Authorization":"Bearer fixture-local"});r=c.getresponse();r.read();assert r.status!=200;c.close()
+    old=helper_pid(worker);os.kill(old,signal.SIGKILL)
+    until(lambda: result(cli("worker","link","list","--json"))["peers"][-1:] is not None and any(p["name"]=="peer-"+grant["id"][:12] and p["state"]=="revoked" for p in result(cli("worker","link","list","--json"))["peers"]))
+    raw.close()
+    until(lambda:result(cli("alice","link","status","spark","--json"))["peers"][0]["a2a"]=="ready")
+
+    # Acceptance happened and the workspace side effect ran, but the caller's
+    # helper dies before the remote task ID arrives. No transport is mocked.
+    reply_waiting.clear();release_reply.clear()
+    with concurrent.futures.ThreadPoolExecutor() as executor:
+        future=executor.submit(task,"alice")
+        assert reply_waiting.wait(15),"worker did not reach post-execution reply boundary"
+        assert (work/"executions").read_text()=="3"
+        os.kill(helper_pid(alice),signal.SIGKILL)
+        response=future.result(timeout=15)
+        assert "error" in response[1]
+        release_reply.set()
+    assert result(cli("alice","link","tasks","--json"))["submissions"][0]["state"]=="unknown"
+    until(lambda:result(cli("alice","link","status","spark","--json"))["peers"][0]["a2a"]=="ready")
+    assert (work/"executions").read_text()=="3"
     stop(alice);stop(worker)
     worker=start("worker");alice=start("alice")
     assert result(cli("alice","link","status","spark","--json"))["peers"][0]["a2a"]=="ready"
     peers=result(cli("worker","link","list","--json"))["peers"]
-    revoked=next(p["name"] for p in peers if p["identity"]==peers[0]["identity"])
+    first_packet=json.loads(base64.urlsafe_b64decode(invite))
+    revoked="peer-"+first_packet["capability"].split(".")[0][:12]
     assert result(cli("worker","link","revoke",revoked,"--json"))["state"]=="revoked"
     states=[result(cli(n,"link","status","spark","--json"))["peers"][0]["a2a"] for n in ("alice","bob")]
     assert sorted(states)==["ready","unavailable"],states
+    stop(worker);worker=start("worker")
+    assert result(cli("alice","link","status","spark","--json"))["peers"][0]["a2a"]=="unavailable"
+    assert result(cli("bob","link","status","spark","--json"))["peers"][0]["a2a"]=="ready"
     for name in ("alice","bob","worker"):
+        assert result(cli(name,"link","disable","--json"))["enabled"] is False
         assert result(cli(name,"link","disable","--json"))["enabled"] is False
     print("PASS: native plugin install/setup, gateway lifecycle, two enrollments, replay rejection, named agent task once, journal, restart, isolated revocation and disable")
     print("Evidence directory:",root)

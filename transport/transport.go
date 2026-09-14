@@ -35,6 +35,18 @@ type listener struct {
 	once  sync.Once
 }
 
+type boundedConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *boundedConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
+}
+
 func (l *listener) Accept() (net.Conn, error) {
 	select {
 	case <-l.done:
@@ -59,6 +71,7 @@ func Start(cfg Config, handler http.Handler) (*Server, error) {
 		return nil, errors.New("link: explicit identity, relay region, allowed client and handler required")
 	}
 	l := &listener{conns: make(chan net.Conn), done: make(chan struct{})}
+	slots := make(chan struct{}, 16)
 	node := &tailcat.Server{Key: cfg.Key, PresharedKey: cfg.PSK, Region: cfg.Region,
 		AllowedClients: append([]key.NodePublic(nil), cfg.Clients...),
 		Logf:           func(string, ...any) {},
@@ -69,6 +82,13 @@ func Start(cfg Config, handler http.Handler) (*Server, error) {
 			return nil
 		}
 		return func(c net.Conn) {
+			select {
+			case slots <- struct{}{}:
+			default:
+				c.Close()
+				return
+			}
+			c = &boundedConn{Conn: c, release: func() { <-slots }}
 			// Do not accumulate goroutines or queues when HTTP cannot accept.
 			select {
 			case <-l.done:

@@ -21,15 +21,16 @@ from .support import Helper, LinkError, compatible, configuration, config_update
 MAX_BODY = 1_048_576
 METHODS = {"SendMessage", "message/send", "GetTask", "tasks/get", "ListTasks", "tasks/list", "CancelTask", "tasks/cancel"}
 
-def http_request(url, method="GET", data=None, token="", headers=None, admission=None):
+def http_request(url, method="GET", data=None, token="", headers=None, admission=None, authorize=None, timeout=105):
     u = urlsplit(url)
     if u.scheme != "http" or u.hostname != "127.0.0.1" or u.username:
         raise LinkError("Non-local internal endpoint refused")
-    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=105)
+    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=timeout)
     hdr = {"Authorization":"Bearer " + token, "Content-Type":"application/json", **(headers or {})}
     try:
         if admission:
             with admission:
+                if authorize:authorize()
                 conn.request(method, u.path or "/", body=data, headers=hdr)
         else:
             conn.request(method, u.path or "/", body=data, headers=hdr)
@@ -69,6 +70,7 @@ class Service:
         self.forwarders={}
         self.bootstrap={}
         self.attempts={}
+        self.reservations={}
         self.helper=None
         self.control=secret_get("LINK_CONTROL_TOKEN")
         if not self.control: raise LinkError("Run hermes link setup first")
@@ -112,6 +114,11 @@ class Service:
             for p in self.peers():
                 if p["state"]=="pending" and p["direction"]=="inbound": self.revoke(p["name"])
             self.store.abandon_pending()
+            with self.store._db() as db:
+                db.execute("UPDATE submissions SET state='unknown' WHERE state='dispatching'")
+            # Retry interrupted revocation cleanup without restoring any grant.
+            for p in self.peers():
+                if p["state"]=="revoked":self.revoke(p["name"])
             self.start_helper()
             runtime={"url":self.url,"pid":os.getpid()}
             tmp=self.directory/"runtime.tmp";tmp.write_text(json.dumps(runtime));tmp.chmod(0o600);tmp.replace(self.directory/"runtime.json")
@@ -173,6 +180,12 @@ class Service:
                 agents[p["name"]]={"url":self.url+"/peer/"+p["name"],"auth":{"type":"bearer","token":"${"+ref+"}"},"timeout":110,"link_owned":True}
         config_update(update)
     def start_helper(self):
+        compatible()  # gate restarts as well as initial receiving setup
+        # No bootstrap survives a helper crash. Burn incomplete grants rather
+        # than leaving persistent pending secrets or permitting delayed ACKs.
+        for p in self.peers():
+            if p["direction"]=="inbound" and p["state"]=="pending":self.revoke(p["name"])
+        self.bootstrap.clear();self.attempts.clear()
         self.helper=Helper(self.cfg["helper"],self.cfg["helper_sha256"])
         self.forwarders={}
         for p in self.peers():
@@ -184,6 +197,12 @@ class Service:
         failures=0
         while not self.stopped.wait(1):
             with self.lock:
+                for ident,inv in list(self.bootstrap.items()):
+                    if time.time()>=inv["expires"]:
+                        if self.helper and self.helper.proc.poll() is None:
+                            try:self.helper.call("close",id="invite-"+ident)
+                            except LinkError:pass
+                        self.bootstrap.pop(ident,None);self.attempts.pop(ident,None)
                 for p in self.peers():
                     if p["direction"]=="inbound" and p["state"]=="pending" and time.time()-p["created"]>300: self.revoke(p["name"])
                 if self.helper and self.helper.proc.poll() is None: continue
@@ -286,9 +305,9 @@ class Service:
             if name and p["name"]!=name:continue
             row={k:p[k] for k in ("name","direction","state","identity")}
             row.update(helper="ready" if alive else "unavailable",transport=paths.get(p["id"],"unavailable"),authentication="unknown",a2a="unknown")
-            if alive and p["direction"]=="outbound" and p["state"] in ("pending","trusted"):
+            if name and alive and p["direction"]=="outbound" and p["state"] in ("pending","trusted"):
                 try:
-                    code,_,_=http_request(self.forwarders[p["name"]]+"/.well-known/agent-card.json",token=self.control)
+                    code,_,_=http_request(self.forwarders[p["name"]]+"/.well-known/agent-card.json",token=self.control,timeout=3)
                     if code==200:
                         row.update(authentication="ready",a2a="ready")
                         if p["state"]=="pending":self.state(p["name"],"trusted");row["state"]="trusted"
@@ -297,6 +316,38 @@ class Service:
             rows.append(row)
         if name and not rows:raise LinkError("Unknown peer")
         return {"enabled":not self.stopped.is_set(),"peers":rows}
+
+    def admitted(self,name,submission=False):
+        """Run under admission lock immediately before sending local HTTP bytes.
+
+        Revocation commits under this same lock. Work sent before that cutoff
+        may continue; no request is admitted after the durable deny.
+        """
+        p=self.peer(name)
+        if p["state"]!="trusted":raise LinkError("Peer access revoked or pending")
+        if submission:
+            from plugins.platforms.a2a import protocol
+            active=sum(self.adapter.tasks.list(peer=name,state=s,with_total=True)[2]
+                       for s in (protocol.STATE_SUBMITTED,protocol.STATE_WORKING,protocol.STATE_INPUT_REQUIRED))
+            if max(active,self.reservations.get(name,0))>=2 or sum(self.reservations.values())>=8:
+                raise LinkError("Task concurrency limit reached; retry only after inspecting existing work")
+            self.reservations[name]=self.reservations.get(name,0)+1
+
+    def inspect_submission(self,ident):
+        with self.store._db() as db:
+            row=db.execute("SELECT peer,state,remote_id FROM submissions WHERE id=?",(ident,)).fetchone()
+        if not row:raise LinkError("Unknown local submission identifier")
+        name,state,remote=row
+        result={"id":ident,"peer":name,"submission":state,"remote_id":remote,"execution":"unknown"}
+        if not remote:return result
+        p=self.peer(name)
+        if p["state"]!="trusted":return result
+        try:
+            code,_,body=http_request(self.forwarders[name]+"/","POST",json.dumps({"jsonrpc":"2.0","id":1,"method":"GetTask","params":{"id":remote}}).encode(),self.control)
+            reply=json.loads(body)
+            if code==200 and "result" in reply:result.update(remote_task=reply["result"],execution="remote-record-found")
+        except Exception:pass
+        return result
 
     def route(self,path,method,headers,data):
         def result(x):return 200,{},json.dumps(x).encode()
@@ -316,6 +367,7 @@ class Service:
                 if op=="tasks":
                     with self.store._db() as db:rows=db.execute("SELECT id,peer,state,remote_id FROM submissions ORDER BY created DESC LIMIT 100").fetchall()
                     return result({"submissions":[dict(zip(("id","peer","state","remote_id"),r)) for r in rows]})
+                if op=="task":return result(self.inspect_submission(body["id"]))
             raise LinkError("Unknown control operation")
         parts=path.split("/")
         if len(parts)<4:raise LinkError("Unknown route")
@@ -331,12 +383,27 @@ class Service:
             with self.lock:
                 p=self.peer(name);s=self.material(p)
                 if p["direction"]!="inbound" or p["state"]!="trusted" or headers.get("X-Link-Identity")!=p["identity"] or not hmac.compare_digest(headers.get("Authorization",""),"Bearer "+s["token"]):raise LinkError("Peer not authorized")
+            submission=False
             if data:
                 rpc=json.loads(data)
                 if rpc.get("method") not in METHODS or (rpc.get("params") or {}).get("tenant"):raise LinkError("Operation or tenant refused")
+                submission=rpc.get("method") in ("SendMessage","message/send")
                 if (rpc.get("params",{}).get("configuration") or {}).get("taskPushNotificationConfig"):raise LinkError("Push callbacks unsupported for linking")
             # Exactly this adapter's root endpoint; never follow a peer URL.
-            return http_request("http://127.0.0.1:"+str(self.adapter._httpd.server_port)+suffix,method,data,s["token"])
+            reserved=False
+            def admit():
+                nonlocal reserved
+                self.admitted(name,submission);reserved=submission
+            try:
+                status,hdr,body=http_request("http://127.0.0.1:"+str(self.adapter._httpd.server_port)+suffix,method,data,s["token"],admission=self.lock,authorize=admit)
+                if method=="GET" and status==200:
+                    card=json.loads(body)
+                    card.setdefault("capabilities",{}).update(streaming=False,pushNotifications=False)
+                    body=json.dumps(card).encode()
+                return status,hdr,body
+            finally:
+                if reserved:
+                    with self.lock:self.reservations[name]-=1
         if kind=="peer":
             p=self.peer(name)
             if p["direction"]!="outbound" or p["state"] not in ("pending","trusted"):raise LinkError("Peer unavailable")
@@ -348,7 +415,10 @@ class Service:
                 if rpc.get("method") not in METHODS:raise LinkError("Operation unsupported; use polling")
                 if rpc["method"] in ("SendMessage","message/send"):
                     submission=uuid.uuid4().hex
-                    with self.store._db() as db:db.execute("INSERT INTO submissions VALUES (?,?, 'dispatching',NULL,?)",(submission,name,time.time()))
+                    with self.store._db() as db:
+                        if db.execute("SELECT count(*) FROM submissions").fetchone()[0]>=4096:
+                            raise LinkError("Submission journal limit reached; archive before submitting more work")
+                        db.execute("INSERT INTO submissions VALUES (?,?, 'dispatching',NULL,?)",(submission,name,time.time()))
             try:
                 status,hdr,body=http_request(self.forwarders[name]+suffix,method,data,self.control)
                 if method=="GET" and status==200:
@@ -360,7 +430,7 @@ class Service:
                 if submission:
                     reply=json.loads(body)
                     payload=reply.get("result",{});task=payload.get("task",payload)
-                    with self.store._db() as db:db.execute("UPDATE submissions SET state=?,remote_id=? WHERE id=?",("answered" if status==200 else "unknown",task.get("id"),submission))
+                    with self.store._db() as db:db.execute("UPDATE submissions SET state=?,remote_id=? WHERE id=?",("answered" if status==200 and "result" in reply else "unknown",task.get("id"),submission))
                 return status,hdr,body
             except Exception:
                 if submission:
@@ -373,6 +443,8 @@ from plugins.platforms.a2a.adapter import A2AAdapter
 class LinkAdapter(A2AAdapter):
     def __init__(self,config):
         compatible()
+        if secret_get("A2A_BEARER_TOKEN") or secret_get("A2A_PEER_TOKENS"):
+            raise LinkError("Use a dedicated profile without another A2A receiver's credentials")
         self._env={k:os.environ.get(k) for k in ("A2A_PEER_TOKENS","A2A_BEARER_TOKEN","A2A_TRUSTED_PEERS","A2A_HOST","A2A_PORT")}
         control=secret_get("LINK_CONTROL_TOKEN")
         if not control:raise LinkError("Run hermes link setup")
@@ -387,6 +459,7 @@ class LinkAdapter(A2AAdapter):
     async def connect(self,**kwargs):
         from gateway.status import acquire_scoped_lock
         if not configuration().get("enabled"):return False
+        compatible()
         acquired,_=acquire_scoped_lock("tailcat-link",str(home()))
         if not acquired:raise LinkError("Another link lifecycle owner is running for this profile")
         if not await super().connect(**kwargs):return False
