@@ -91,7 +91,11 @@ class Service:
                         self.send_error(413); return
                     data=self.rfile.read(length)
                     status,headers,body=service.route(self.path,self.command,self.headers,data)
-                except Exception:
+                except Exception as exc:
+                    import logging, traceback
+                    frames=traceback.extract_tb(exc.__traceback__)
+                    location=frames[-1] if frames else None
+                    logging.getLogger(__name__).warning("Link request refused: %s at %s:%s",type(exc).__name__,location.name if location else "unknown",location.lineno if location else 0)
                     status,headers,body=400,{},b'{"error":"link request refused; check status"}'
                 try:
                     self.send_response(status)
