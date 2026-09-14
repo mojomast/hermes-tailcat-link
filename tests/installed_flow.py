@@ -1,6 +1,7 @@
 """Installed CLI journey; actual gateway, tools, Tailcat and a local model fixture."""
 
 import concurrent.futures
+from contextlib import contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -239,6 +240,14 @@ def until(predicate, seconds=20):
             return
         time.sleep(0.1)
     raise AssertionError("condition deadline exceeded")
+
+
+@contextmanager
+def release_on_exit():
+    try:
+        yield
+    finally:
+        release_reply.set()
 
 
 def peer_http(name, method="GetTask", params=None, path="/"):
@@ -535,13 +544,19 @@ try:
         )
     )
 
+    until(
+        lambda: (
+            result(cli("bob", "link", "status", "spark", "--json"))["peers"][0]["a2a"]
+            == "ready"
+        )
+    )
     # Acceptance happened and the workspace side effect ran, but the caller's
     # helper dies before the remote task ID arrives. No transport is mocked.
     reply_waiting.clear()
     release_reply.clear()
     blocked.clear()
     two_waiting.clear()
-    with concurrent.futures.ThreadPoolExecutor() as executor:
+    with concurrent.futures.ThreadPoolExecutor() as executor, release_on_exit():
         future = executor.submit(task, "alice")
         assert reply_waiting.wait(15), (
             "worker did not reach post-execution reply boundary"
@@ -588,7 +603,7 @@ try:
     revoked = "peer-" + first_packet["capability"].split(".")[0][:12]
     reply_waiting.clear()
     release_reply.clear()
-    with concurrent.futures.ThreadPoolExecutor() as executor:
+    with concurrent.futures.ThreadPoolExecutor() as executor, release_on_exit():
         running = executor.submit(task, "alice")
         assert reply_waiting.wait(15)
         assert (work / "executions").read_text() == "5"
