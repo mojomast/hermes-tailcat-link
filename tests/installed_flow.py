@@ -20,6 +20,8 @@ root=Path(tempfile.mkdtemp(prefix="hermes-link-installed-"))
 processes=[]
 release_reply=threading.Event();release_reply.set()
 reply_waiting=threading.Event()
+two_waiting=threading.Event()
+blocked=[]
 work=root/"worker-workspace";work.mkdir()
 (work/"run_suite.py").write_text("from pathlib import Path\np=Path('executions')\nn=int(p.read_text()) if p.exists() else 0\np.write_text(str(n+1))\nprint('LINK-OK')\n")
 class Provider(BaseHTTPRequestHandler):
@@ -30,9 +32,11 @@ class Provider(BaseHTTPRequestHandler):
         messages=q.get("messages",[])
         last=messages[-1] if messages else {}
         if q.get("model")=="fixture-worker" and last.get("role")=="tool" and not release_reply.is_set():
+            blocked.append(True)
+            if len(blocked)>=2:two_waiting.set()
             reply_waiting.set()
             assert release_reply.wait(40), "test provider release deadline"
-        with (root/"provider-calls.jsonl").open("a") as f:f.write(json.dumps({"tools":sorted(tools),"last_role":last.get("role"),"model":q.get("model")})+"\n")
+        with (root/"provider-calls.jsonl").open("a") as f:f.write(json.dumps({"tools":sorted(tools),"last_role":last.get("role"),"model":q.get("model"),"user_turns":sum(m.get("role")=="user" for m in messages)})+"\n")
         tool=None;args={}
         if last.get("role")!="tool":
             if q.get("model")=="fixture-alice" and ("a2a_call" in tools or "tool_call" in tools):
@@ -111,7 +115,10 @@ def task(name,context=""):
     return peer_http(name,"SendMessage",{"message":{"role":"user","contextId":context,"parts":[{"kind":"text","text":"Run the test suite once."}]}})
 
 def helper_pid(owner):
-    children=Path(f"/proc/{owner.pid}/task/{owner.pid}/children").read_text().split()
+    children=set()
+    for path in Path(f"/proc/{owner.pid}/task").glob("*/children"):
+        try:children.update(path.read_text().split())
+        except FileNotFoundError:pass
     found=[int(pid) for pid in children if Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0]==os.fsencode(helper)]
     assert len(found)==1,"expected exactly one owned helper"
     return found[0]
@@ -172,7 +179,10 @@ try:
     code,bobtask=task("bob",own["contextId"])
     assert code==200 and "result" in bobtask
     bobtask=bobtask["result"].get("task",bobtask["result"])
-    assert bobtask["contextId"]!=own["contextId"]
+    assert bobtask["id"]!=remote
+    # Public context IDs can match; the private gateway session must not.
+    starts=[json.loads(l)["user_turns"] for l in (root/"provider-calls.jsonl").read_text().splitlines() if json.loads(l)["model"]=="fixture-worker" and json.loads(l)["last_role"]=="user" and json.loads(l)["tools"]]
+    assert len(starts)==2 and starts[0]==starts[1],"Bob continued Alice's inference history"
     assert peer_http("bob",params={"id":bobtask["id"]})[1].get("result")
     listed=peer_http("bob","ListTasks")[1]["result"]["tasks"]
     assert remote not in [t["id"] for t in listed]
@@ -200,36 +210,61 @@ try:
 
     # Acceptance happened and the workspace side effect ran, but the caller's
     # helper dies before the remote task ID arrives. No transport is mocked.
-    reply_waiting.clear();release_reply.clear()
+    reply_waiting.clear();release_reply.clear();blocked.clear();two_waiting.clear()
     with concurrent.futures.ThreadPoolExecutor() as executor:
         future=executor.submit(task,"alice")
         assert reply_waiting.wait(15),"worker did not reach post-execution reply boundary"
         assert (work/"executions").read_text()=="3"
+        second=executor.submit(task,"alice")
+        assert two_waiting.wait(15),"second bounded task did not reach reply boundary"
+        assert (work/"executions").read_text()=="4"
+        rejected=task("alice")
+        assert rejected[0]!=200 or "error" in rejected[1]
+        assert (work/"executions").read_text()=="4"
+        assert peer_http("bob",params={"id":bobtask["id"]})[1].get("result")
         os.kill(helper_pid(alice),signal.SIGKILL)
         response=future.result(timeout=15)
         assert "error" in response[1]
+        assert "error" in second.result(timeout=15)[1]
         release_reply.set()
     assert result(cli("alice","link","tasks","--json"))["submissions"][0]["state"]=="unknown"
     until(lambda:result(cli("alice","link","status","spark","--json"))["peers"][0]["a2a"]=="ready")
-    assert (work/"executions").read_text()=="3"
+    assert (work/"executions").read_text()=="4"
     stop(alice);stop(worker)
     worker=start("worker");alice=start("alice")
+    assert task("alice")[0]!=200,"unknown outcome silently resubmitted after restart"
+    assert (work/"executions").read_text()=="4"
+    for submission in result(cli("alice","link","tasks","--json"))["submissions"]:
+        if submission["state"]=="unknown":cli("alice","link","acknowledge",submission["id"],"--json")
     assert result(cli("alice","link","status","spark","--json"))["peers"][0]["a2a"]=="ready"
     peers=result(cli("worker","link","list","--json"))["peers"]
     first_packet=json.loads(base64.urlsafe_b64decode(invite))
     revoked="peer-"+first_packet["capability"].split(".")[0][:12]
-    assert result(cli("worker","link","revoke",revoked,"--json"))["state"]=="revoked"
+    reply_waiting.clear();release_reply.clear()
+    with concurrent.futures.ThreadPoolExecutor() as executor:
+        running=executor.submit(task,"alice")
+        assert reply_waiting.wait(15)
+        assert (work/"executions").read_text()=="5"
+        revocation=result(cli("worker","link","revoke",revoked,"--json"))
+        assert revocation["state"]=="revoked" and "may continue" in revocation["running_work"]
+        assert "error" in running.result(timeout=15)[1]
+        release_reply.set()
     states=[result(cli(n,"link","status","spark","--json"))["peers"][0]["a2a"] for n in ("alice","bob")]
     assert sorted(states)==["ready","unavailable"],states
     stop(worker);worker=start("worker")
     assert result(cli("alice","link","status","spark","--json"))["peers"][0]["a2a"]=="unavailable"
     assert result(cli("bob","link","status","spark","--json"))["peers"][0]["a2a"]=="ready"
-    for name in ("alice","bob","worker"):
+    for name,owner in (("alice",alice),("bob",bob),("worker",worker)):
+        pid=helper_pid(owner)
         assert result(cli(name,"link","disable","--json"))["enabled"] is False
         assert result(cli(name,"link","disable","--json"))["enabled"] is False
+        until(lambda:not Path(f"/proc/{pid}").exists())
+        until(lambda:not (root/name/"plugin-data/tailcat-link/runtime.json").exists())
+        assert owner.poll() is None,"link disable terminated the entire gateway"
     print("PASS: native plugin install/setup, gateway lifecycle, two enrollments, replay rejection, named agent task once, journal, restart, isolated revocation and disable")
     print("Evidence directory:",root)
 finally:
+    release_reply.set()
     for p in processes:
         if p.poll() is None:
             p.terminate()

@@ -80,6 +80,7 @@ class Service:
                 direction TEXT, state TEXT, identity TEXT, secret_ref TEXT, created REAL);
               CREATE TABLE IF NOT EXISTS submissions (id TEXT PRIMARY KEY, peer TEXT,
                 state TEXT, remote_id TEXT, created REAL);
+              CREATE TABLE IF NOT EXISTS acknowledgments (submission TEXT PRIMARY KEY, acknowledged REAL);
             """)
         service=self
         class Handler(BaseHTTPRequestHandler):
@@ -368,6 +369,11 @@ class Service:
                     with self.store._db() as db:rows=db.execute("SELECT id,peer,state,remote_id FROM submissions ORDER BY created DESC LIMIT 100").fetchall()
                     return result({"submissions":[dict(zip(("id","peer","state","remote_id"),r)) for r in rows]})
                 if op=="task":return result(self.inspect_submission(body["id"]))
+                if op=="acknowledge":
+                    with self.store._db() as db:
+                        if not db.execute("SELECT 1 FROM submissions WHERE id=? AND state='unknown'",(body["id"],)).fetchone():raise LinkError("Only an unknown submission can be acknowledged")
+                        db.execute("INSERT OR IGNORE INTO acknowledgments VALUES (?,?)",(body["id"],time.time()))
+                    return result({"id":body["id"],"outcome":"unknown","future_submissions":"operator-authorized; no task was replayed"})
             raise LinkError("Unknown control operation")
         parts=path.split("/")
         if len(parts)<4:raise LinkError("Unknown route")
@@ -416,6 +422,9 @@ class Service:
                 if rpc["method"] in ("SendMessage","message/send"):
                     submission=uuid.uuid4().hex
                     with self.store._db() as db:
+                        unresolved=db.execute("SELECT id FROM submissions WHERE peer=? AND state='unknown' AND id NOT IN (SELECT submission FROM acknowledgments) LIMIT 1",(name,)).fetchone()
+                        if unresolved:
+                            raise LinkError("Unresolved submission outcome; no task sent. Operator must inspect hermes link tasks and explicitly acknowledge " + unresolved[0])
                         if db.execute("SELECT count(*) FROM submissions").fetchone()[0]>=4096:
                             raise LinkError("Submission journal limit reached; archive before submitting more work")
                         db.execute("INSERT INTO submissions VALUES (?,?, 'dispatching',NULL,?)",(submission,name,time.time()))

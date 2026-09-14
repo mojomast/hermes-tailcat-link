@@ -28,6 +28,8 @@ def setup_parser(parser):
         p=sub.add_parser(cmd);p.add_argument("name");p.add_argument("--json",action="store_true")
     p=sub.add_parser("task",help="Poll a known journal entry without resubmitting")
     p.add_argument("id");p.add_argument("--json",action="store_true")
+    p=sub.add_parser("acknowledge",help="Acknowledge an unknown outcome and permit future submissions; does not replay")
+    p.add_argument("id");p.add_argument("--json",action="store_true")
 
 def configure(args):
     compatible()
@@ -102,6 +104,7 @@ def dispatch(args):
         elif cmd in ("status","revoke"):result=control(cmd,name=args.name)
         elif cmd=="tasks":result=control("tasks")
         elif cmd=="task":result=control("task",id=args.id)
+        elif cmd=="acknowledge":result=control("acknowledge",id=args.id)
         else:raise LinkError("Unknown link command")
         if cmd=="invite" and not args.json:
             print(result["direction"]);print(result["invitation"])
