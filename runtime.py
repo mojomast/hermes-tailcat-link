@@ -2,15 +2,12 @@
 
 import asyncio
 import base64
-import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
 import os
 import secrets
-import socket
-import sqlite3
 import threading
 import time
 import uuid
@@ -196,7 +193,11 @@ class Service:
         try:
             # Crash recovery burns pending enrollments before exposing any receivers.
             for p in self.peers():
-                if p["state"] == "pending" and p["direction"] == "inbound":
+                if p["state"] == "pending" and (
+                    p["direction"] == "inbound"
+                    or not secret_get(p["secret_ref"])
+                    or not secret_get("LINK_LOCAL_" + p["id"].upper())
+                ):
                     self.revoke(p["name"])
             self.store.abandon_pending()
             with self.store._db() as db:
@@ -308,7 +309,7 @@ class Service:
         )["url"]
 
     def publish(self):
-        peers = self.peers()
+        peers = self.peers() if not self.stopped.is_set() else []
 
         def update(c):
             agents = c.setdefault("a2a_agents", {})
@@ -456,6 +457,8 @@ class Service:
         }
 
     def enroll(self, ident, identity, body, ack=False):
+        if self.stopped.is_set():
+            raise LinkError("Link is disabled")
         invitation = self.bootstrap.get(ident)
         if not invitation or time.time() >= invitation["expires"]:
             raise LinkError("Invitation expired")
@@ -653,6 +656,8 @@ class Service:
         Revocation commits under this same lock. Work sent before that cutoff
         may continue; no request is admitted after the durable deny.
         """
+        if self.stopped.is_set():
+            raise LinkError("Link is disabled")
         p = self.peer(name)
         if p["state"] != "trusted":
             raise LinkError("Peer access revoked or pending")
@@ -738,6 +743,7 @@ class Service:
                     return result(self.revoke(body["name"]))
                 if op == "disable":
                     self.stopped.set()
+                    self.publish()
                     asyncio.run_coroutine_threadsafe(
                         self.adapter.disconnect(), self.adapter._loop
                     )
@@ -980,6 +986,41 @@ class LinkAdapter(A2AAdapter):
 
         self.platform = Platform("link")
         self.service = None
+        self._task_admission_lock = threading.Lock()
+
+    def _prepare_task(self, params, peer, agent=None):
+        # Count and create under one admission lock, not just an HTTP request
+        # semaphore: a caller timeout must not free a still-working task slot.
+        from plugins.platforms.a2a import protocol
+
+        with self._task_admission_lock:
+            with self.tasks._lock:
+                active = [
+                    r
+                    for r in self.tasks._tasks.values()
+                    if r["state"] not in protocol.TERMINAL_STATES
+                ]
+                full = (
+                    len(active) >= 8 or sum(r.get("peer") == peer for r in active) >= 2
+                )
+            if full:
+                ident = protocol.new_task_id()
+                context = (
+                    protocol.extract_context_id(params) or protocol.new_context_id()
+                )
+                rec = self.tasks.create(
+                    ident, context, peer, *self._scope_for_agent(agent)
+                )
+                message = "Link active-task limit reached; task was not dispatched"
+                self.tasks.complete(ident, protocol.STATE_REJECTED, message)
+                return protocol.build_task(
+                    ident,
+                    context,
+                    protocol.STATE_REJECTED,
+                    message,
+                    created_at=rec["created_iso"],
+                ), None
+            return super()._prepare_task(params, peer, agent)
 
     @property
     def name(self):

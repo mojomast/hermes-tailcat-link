@@ -2,12 +2,13 @@
 
 from contextlib import ExitStack
 import importlib.util
-import json
 from pathlib import Path
 import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -112,6 +113,55 @@ class Contracts(unittest.TestCase):
                 "http://" + secret + "@127.0.0.1/", data=secret.encode()
             )
         self.assertNotIn(secret, str(err.exception))
+
+    def test_actual_task_store_limits_survive_detached_callers(self):
+        import threading
+        from plugins.platforms.a2a import protocol
+
+        for count, peer_names in (
+            (2, ["alice"] * 2),
+            (8, [f"peer-{i}" for i in range(8)]),
+        ):
+            adapter = runtime.LinkAdapter.__new__(runtime.LinkAdapter)
+            adapter.tasks = protocol.TaskStore()
+            adapter._task_admission_lock = threading.Lock()
+            adapter._agents = {"": {"slug": "", "tenant": ""}}
+            for i, peer in enumerate(peer_names):
+                adapter.tasks.create(str(i), "context", peer)
+            rejected, pending = adapter._prepare_task(
+                {
+                    "message": protocol.text_message(
+                        protocol.ROLE_USER, "must not execute"
+                    )
+                },
+                "alice",
+            )
+            self.assertIsNone(pending)
+            self.assertEqual(rejected["status"]["state"], protocol.STATE_REJECTED)
+            self.assertEqual(
+                adapter.tasks.get(rejected["id"], peer="alice")["state"],
+                protocol.STATE_REJECTED,
+            )
+
+    def test_wrong_git_revision_refused(self):
+        with mock.patch.object(
+            support.subprocess,
+            "run",
+            return_value=SimpleNamespace(stdout="unsupported-revision"),
+        ):
+            with self.assertRaises(support.LinkError):
+                support.compatible()
+
+    def test_disabled_cutoff_precedes_admission_and_ack(self):
+        import threading
+
+        service = runtime.Service.__new__(runtime.Service)
+        service.stopped = threading.Event()
+        service.stopped.set()
+        with self.assertRaises(support.LinkError):
+            service.admitted("unused")
+        with self.assertRaises(support.LinkError):
+            service.enroll("unused", "unused", {}, True)
 
 
 if __name__ == "__main__":

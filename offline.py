@@ -1,6 +1,5 @@
 """Offline metadata and deny-only operations. Never starts transport."""
 
-import json
 import sqlite3
 from .support import home, configuration, config_update, LinkError, secret_delete
 from .enrollment import EnrollmentStore, alias
@@ -52,6 +51,10 @@ def deny(op, name=None):
 
             def update(c):
                 c.setdefault("tailcat_link", {})["enabled"] = False
+                agents = c.setdefault("a2a_agents", {})
+                for alias, value in list(agents.items()):
+                    if isinstance(value, dict) and value.get("link_owned"):
+                        agents.pop(alias)
                 c.setdefault("gateway", {}).setdefault("platforms", {}).setdefault(
                     "link", {}
                 )["enabled"] = False
@@ -67,8 +70,7 @@ def deny(op, name=None):
             if not row:
                 raise LinkError("Unknown peer alias")
             db.execute("UPDATE connections SET state='revoked' WHERE name=?", (name,))
-        if row[2] == "inbound":
-            store.revoke(name)
+            db.execute("UPDATE peers SET state='revoked' WHERE name=?", (name,))
         secret_delete(row[1])
         secret_delete("LINK_LOCAL_" + row[0].upper())
 

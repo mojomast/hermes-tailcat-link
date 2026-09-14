@@ -35,7 +35,16 @@ def compatible():
             and hashlib.sha256(Path(modules[n].__file__).read_bytes()).hexdigest() == h
             for n, h in HASHES.items()
         )
-    except (OSError, AttributeError, TypeError):
+        if valid:
+            revision = subprocess.run(
+                ["git", "-C", str(root.parents[2]), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout.strip()
+            valid = revision == PIN
+    except (OSError, AttributeError, TypeError, subprocess.SubprocessError):
         valid = False
     if not valid:
         raise LinkError(

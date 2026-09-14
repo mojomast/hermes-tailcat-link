@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import signal
-import socket
 import secrets
 import base64
 import subprocess
@@ -168,6 +167,7 @@ def env(name):
         "HERMES_HOME": str(h),
         "PYTHONUNBUFFERED": "1",
         "TS_DEBUG_ALWAYS_USE_DERP": "true",
+        "GORACE": "log_path=" + str(root / "helper-race") + " halt_on_error=1",
         "IN_TS_TEST": "true",
         "HERMES_QUIET": "1",
     }
@@ -201,7 +201,7 @@ def result(r):
 def start(name):
     log = open(root / (name + "-gateway.log"), "a")
     p = subprocess.Popen(
-        [sys.executable, "-m", "hermes_cli.main", "gateway", "run"],
+        [sys.executable, str(Path(__file__).with_name("fault_gateway.py"))],
         env=env(name),
         cwd=root,
         stdout=log,
@@ -215,8 +215,10 @@ def start(name):
                 "Gateway exited: "
                 + (root / (name + "-gateway.log")).read_text()[-12000:]
             )
-        if (root / name / "plugin-data/tailcat-link/runtime.json").exists():
-            return p
+        runtime_file = root / name / "plugin-data/tailcat-link/runtime.json"
+        if runtime_file.exists():
+            if json.loads(runtime_file.read_text()).get("pid") == p.pid:
+                return p
         time.sleep(0.1)
     raise AssertionError(
         "Gateway not ready: " + (root / (name + "-gateway.log")).read_text()[-12000:]
@@ -327,6 +329,13 @@ class PrivateHelper:
         self.p.wait(timeout=8)
 
 
+def deadline_expired(signum, frame):
+    raise TimeoutError("installed fixture exceeded its 18-minute deadline")
+
+
+signal.signal(signal.SIGALRM, deadline_expired)
+signal.alarm(1080)
+
 try:
     # The Python environment must have this exact core installed. No development
     # import path is inherited or added; all commands run outside both checkouts.
@@ -358,6 +367,15 @@ try:
         (h / ".env").write_text("OPENAI_API_KEY=" + secrets.token_urlsafe(24) + "\n")
         (h / ".env").chmod(0o600)
         cli(name, "plugins", "install", "file://" + plugin, "--enable")
+        tracked = (
+            subprocess.check_output(["git", "-C", plugin, "ls-files", "-z"])
+            .decode()
+            .split("\0")
+        )
+        for relative in filter(None, tracked):
+            assert (h / "plugins" / "tailcat-link" / relative).read_bytes() == (
+                Path(plugin) / relative
+            ).read_bytes(), relative
         cli(name, "link", "--help")
         cmd = ["link", "setup", "--helper", helper, "--region-file", region, "--json"]
         if name == "worker":
@@ -465,6 +483,12 @@ try:
     assert peer_http("bob", params={"id": bobtask["id"]})[1].get("result")
     listed = peer_http("bob", "ListTasks")[1]["result"]["tasks"]
     assert remote not in [t["id"] for t in listed]
+    for legacy in ("fixture-legacy-empty", "fixture-legacy-missing"):
+        for actor in ("alice", "bob"):
+            for operation in ("GetTask", "CancelTask"):
+                denied = peer_http(actor, operation, {"id": legacy})
+                assert denied[0] != 200 or "error" in denied[1], (actor, operation)
+        assert legacy not in [t["id"] for t in listed]
     assert (work / "executions").read_text() == "2"
 
     # Real pending enrollment: nominated key is NOT yet authorized. Wrong key
@@ -666,6 +690,9 @@ try:
         result(cli("bob", "link", "status", "spark", "--json"))["peers"][0]["a2a"]
         == "ready"
     )
+    from closeout_cases import run as closeout
+
+    closeout(globals())
     for name, owner in (("alice", alice), ("bob", bob), ("worker", worker)):
         pid = helper_pid(owner)
         assert result(cli(name, "link", "disable", "--json"))["enabled"] is False
@@ -675,8 +702,14 @@ try:
             lambda: not (root / name / "plugin-data/tailcat-link/runtime.json").exists()
         )
         assert owner.poll() is None, "link disable terminated the entire gateway"
+        assert not yaml.safe_load((root / name / "config.yaml").read_text()).get(
+            "a2a_agents"
+        )
+    assert not list(root.glob("helper-race.*")), (
+        "helper race detector reported a failure"
+    )
     print(
-        "PASS: native plugin install/setup, gateway lifecycle, two enrollments, replay rejection, named agent task once, journal, restart, isolated revocation and disable"
+        "PASS: packaged native plugin install/setup, gateway lifecycle, two enrollments, replay/concurrent redemption, forwarded ownership, pending/wrong-key denial, task limits, ambiguous submission without replay, active revocation, helper/gateway recovery, journal and disable. Initial named chat task executed exactly once."
     )
     print("Evidence directory:", root)
 finally:

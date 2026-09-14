@@ -1,0 +1,9 @@
+The new standalone plugin code is licensed under the root MIT license.
+Tailcat-derived transport work retains the upstream notice in third_party/TAILCAT-LICENSE.
+The helper depends on github.com/tailscale/tailcat v0.6.0 and its pinned
+Tailscale/Go dependencies; see go.mod and go.sum for exact versions.
+Dependencies fetched during a build retain their own upstream licenses.
+This source distribution does not vendor dependency source or ship generated binaries.
+Any future binary publication must include the applicable dependency notices.
+Hermes and the separate compatibility work retain their existing licenses and
+authorship. In particular, Farhan Noor's A2A hardening is not original plugin work.
