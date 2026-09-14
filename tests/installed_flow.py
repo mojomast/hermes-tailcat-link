@@ -252,13 +252,17 @@ def release_on_exit():
         release_reply.set()
 
 
-def peer_http(name, method="GetTask", params=None, path="/"):
+def peer_http(name, method="GetTask", params=None, path="/", cached=None):
     from dotenv import dotenv_values
     from urllib.parse import urlsplit
 
-    cfg = yaml.safe_load((root / name / "config.yaml").read_text())["a2a_agents"][
-        "spark"
-    ]
+    cfg = (
+        cached
+        if cached is not None
+        else yaml.safe_load((root / name / "config.yaml").read_text())["a2a_agents"][
+            "spark"
+        ]
+    )
     token = dotenv_values(root / name / ".env")[cfg["auth"]["token"][2:-1]]
     u = urlsplit(cfg["url"])
     c = http.client.HTTPConnection(u.hostname, u.port, timeout=115)

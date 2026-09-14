@@ -295,6 +295,45 @@ def run(g):
     assert int((g["work"] / "executions").read_text()) == before
     completed.append("poll-helper-crash")
 
+    # Keep the helper/facade alive at close's first boundary. A client using a
+    # cached, still-authentic URL/token must nevertheless fail AFTER disable.
+    cached = g["yaml"].safe_load((root / "bob/config.yaml").read_text())["a2a_agents"][
+        "spark"
+    ]
+    before = int((g["work"] / "executions").read_text())
+    arm("bob", dict(function="close", line="if self.helper:", action="pause"))
+    try:
+        assert result(cli("bob", "link", "disable", "--json"))["enabled"] is False
+        hit("bob")
+        denied = g["peer_http"](
+            "bob",
+            "SendMessage",
+            {
+                "message": {
+                    "role": "user",
+                    "parts": [{"kind": "text", "text": "Run the test suite once."}],
+                }
+            },
+            cached=cached,
+        )
+        assert denied[0] != 200 or "error" in denied[1]
+        assert int((g["work"] / "executions").read_text()) == before
+    finally:
+        release("bob")
+    stop(g["bob"])
+    cli(
+        "bob",
+        "link",
+        "setup",
+        "--helper",
+        g["helper"],
+        "--region-file",
+        g["region"],
+        "--json",
+    )
+    g["bob"] = start("bob")
+    completed.append("disable-cached-authorization")
+
     # Offline deny requires an absent local owner, persists locally, and must
     # not be represented as successful remote cleanup or task cancellation.
     stop(g["bob"])

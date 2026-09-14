@@ -650,6 +650,15 @@ class Service:
             raise LinkError("Unknown peer")
         return {"enabled": not self.stopped.is_set(), "peers": rows}
 
+    def outbound_admitted(self, name):
+        # Called under the same lock as local revoke/disable immediately before
+        # emitting bytes, including when a client retained a cached alias URL.
+        if self.stopped.is_set() or self.peer(name)["state"] not in (
+            "pending",
+            "trusted",
+        ):
+            raise LinkError("Peer access revoked or link disabled")
+
     def admitted(self, name, submission=False):
         """Run under admission lock immediately before sending local HTTP bytes.
 
@@ -725,6 +734,9 @@ class Service:
         return result
 
     def route(self, path, method, headers, data):
+        if self.stopped.is_set():
+            raise LinkError("Link is disabled")
+
         def result(x):
             return 200, {}, json.dumps(x).encode()
 
@@ -901,7 +913,12 @@ class Service:
                         )
             try:
                 status, hdr, body = http_request(
-                    self.forwarders[name] + suffix, method, data, self.control
+                    self.forwarders[name] + suffix,
+                    method,
+                    data,
+                    self.control,
+                    admission=self.lock,
+                    authorize=lambda: self.outbound_admitted(name),
                 )
                 if method == "GET" and status == 200:
                     card = json.loads(body)

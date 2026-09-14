@@ -161,6 +161,10 @@ class Contracts(unittest.TestCase):
         with self.assertRaises(support.LinkError):
             service.admitted("unused")
         with self.assertRaises(support.LinkError):
+            service.outbound_admitted("unused")
+        with self.assertRaises(support.LinkError):
+            service.route("/", "POST", {}, b"{}")
+        with self.assertRaises(support.LinkError):
             service.enroll("unused", "unused", {}, True)
 
 
