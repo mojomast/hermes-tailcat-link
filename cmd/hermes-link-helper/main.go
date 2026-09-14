@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tailscale/tailcat"
@@ -223,6 +224,9 @@ func command(q request) (any, error) {
 			c.Close()
 			return nil, err
 		}
+		var mu sync.Mutex
+		closed := false
+		resets := 0
 		h := handlerLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !same(r.Header.Get("Authorization"), "Bearer "+q.LocalToken) || !allowedPath(r.URL.Path) {
 				fail(w, 401)
@@ -236,12 +240,40 @@ func command(q request) (any, error) {
 			req, _ := http.NewRequestWithContext(r.Context(), r.Method, "http://peer.invalid"+r.URL.Path, bytes.NewReader(data))
 			req.Header.Set("Authorization", "Bearer "+q.Token)
 			req.Header.Set("Content-Type", "application/json")
-			resp, err := c.Do(req)
+			mu.Lock()
+			if closed {
+				mu.Unlock()
+				fail(w, 503)
+				return
+			}
+			current := c
+			mu.Unlock()
+			resp, err := current.Do(req)
+			if err != nil {
+				// A restarted receiver may invalidate the old engine's sessions.
+				// Recreate ONLY for future requests. Never replay this request.
+				mu.Lock()
+				if !closed && c == current && resets < 3 {
+					resets++
+					if replacement, e := transport.NewClient(q.Address, q.Key); e == nil {
+						c = replacement
+						current.Close()
+					}
+				}
+				mu.Unlock()
+			}
 			forward(w, resp, err)
 		}))
 		server := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 110 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 16384}
 		go server.Serve(netutil.LimitListener(ln, 16))
-		services[q.ID] = owned{close: func() { server.Close(); ln.Close(); c.Close() }}
+		services[q.ID] = owned{close: func() {
+			mu.Lock()
+			closed = true
+			c.Close()
+			mu.Unlock()
+			server.Close()
+			ln.Close()
+		}}
 		return map[string]string{"url": "http://" + ln.Addr().String()}, nil
 	case "exchange":
 		if q.Path != "/enroll" && q.Path != "/ack" {

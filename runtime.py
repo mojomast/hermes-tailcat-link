@@ -351,15 +351,19 @@ class Service:
         self.attempts.clear()
         self.helper = Helper(self.cfg["helper"], self.cfg["helper_sha256"])
         self.forwarders = {}
-        for p in self.peers():
-            if p["state"] not in ("trusted", "pending"):
-                continue
-            if p["direction"] == "inbound" and p["state"] == "trusted":
-                self.receive(p)
-            elif p["direction"] == "outbound":
-                self.forward(p)
-        self.auth_table()
-        self.publish()
+        try:
+            for p in self.peers():
+                if p["state"] not in ("trusted", "pending"):
+                    continue
+                if p["direction"] == "inbound" and p["state"] == "trusted":
+                    self.receive(p)
+                elif p["direction"] == "outbound":
+                    self.forward(p)
+            self.auth_table()
+            self.publish()
+        except Exception:
+            self.helper.close()
+            raise
 
     def watch(self):
         failures = 0
@@ -393,8 +397,14 @@ class Service:
                     if self.helper:
                         self.helper.close()
                     self.start_helper()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    import logging
+
+                    logging.getLogger(__name__).warning(
+                        "Link helper recovery attempt %d failed (%s)",
+                        failures,
+                        type(exc).__name__,
+                    )
 
     def close(self):
         self.stopped.set()
