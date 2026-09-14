@@ -25,6 +25,8 @@ type Config struct {
 	PSK     tailcat.PresharedKey
 	Region  *tailcfg.DERPRegion
 	Clients []key.NodePublic
+	// Enrollment allows unpaired keys ONLY for a caller-supplied enrollment handler.
+	Enrollment bool
 }
 
 type listener struct {
@@ -53,7 +55,7 @@ type Server struct {
 }
 
 func Start(cfg Config, handler http.Handler) (*Server, error) {
-	if cfg.Key.IsZero() || cfg.PSK.IsZero() || cfg.Region == nil || len(cfg.Clients) == 0 || handler == nil {
+	if cfg.Key.IsZero() || cfg.PSK.IsZero() || cfg.Region == nil || (len(cfg.Clients) == 0 && !cfg.Enrollment) || handler == nil {
 		return nil, errors.New("link: explicit identity, relay region, allowed client and handler required")
 	}
 	l := &listener{conns: make(chan net.Conn), done: make(chan struct{})}
@@ -77,7 +79,15 @@ func Start(cfg Config, handler http.Handler) (*Server, error) {
 			}
 		}
 	}
-	s := &Server{node: node, listener: l, http: &http.Server{Handler: handler,
+	limited := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if cfg.Enrollment && (r.Method != "POST" || (r.URL.Path != "/enroll" && r.URL.Path != "/ack")) {
+			http.NotFound(w, r)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		handler.ServeHTTP(w, r)
+	})
+	s := &Server{node: node, listener: l, http: &http.Server{Handler: limited,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second,
 		WriteTimeout: 2 * time.Minute, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10}}
 	if err := node.Start(); err != nil {
