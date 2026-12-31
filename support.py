@@ -55,9 +55,9 @@ def compatible():
 
 
 def home():
-    from hermes_constants import get_hermes_home
+    from . import hermes_adapter
 
-    return get_hermes_home()
+    return hermes_adapter.profile_home()
 
 
 def secret_set(ref, value):

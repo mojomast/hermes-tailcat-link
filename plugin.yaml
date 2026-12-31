@@ -1,5 +1,6 @@
 name: tailcat-link
-version: 0.1.0
+version: "0.2.0"
+requires_hermes: ">=1.1.0"
 label: Tailcat instance linking
 description: Explicit one-way pairing and A2A task transport for operator-owned devices.
 author: mojomast
