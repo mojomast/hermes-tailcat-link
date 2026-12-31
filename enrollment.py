@@ -41,9 +41,9 @@ class EnrollmentStore:
 
     def __init__(self, directory=None, clock=time.time):
         if directory is None:
-            from plugins.plugin_storage import plugin_data_dir
+            from . import hermes_adapter
 
-            directory = plugin_data_dir("tailcat-link")
+            directory = hermes_adapter.services().data_dir
         self.directory = Path(directory)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.directory.is_symlink():

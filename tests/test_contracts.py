@@ -36,7 +36,11 @@ class Contracts(unittest.TestCase):
             ),
             patch("socket.socket", side_effect=AssertionError("socket while disabled")),
         ):
-            plugin.register(Context())
+            from hermes_sdk.testing import FakeServices, TestHost
+
+            self.assertFalse(hasattr(plugin, "register"))
+            with TestHost(plugin.plugin, services=FakeServices()):
+                pass
 
     def test_security_gate_setup_adapter_and_restart_fail_closed(self):
         from plugins.platforms.a2a import adapter
